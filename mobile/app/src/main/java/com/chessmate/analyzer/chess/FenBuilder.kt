@@ -211,8 +211,9 @@ class TurnTracker(private val defaultTurn: String = "w") {
             val alt = FenBuilder.validateFenPosition(placement, fallback, castling)
             if (alt.valid) res = alt
         }
-        if (res.valid && res.board != null) {
-            prevBoard = res.board.copy()
+        val board = res.board
+        if (res.valid && board != null) {
+            prevBoard = board.copy()
         }
         return res
     }

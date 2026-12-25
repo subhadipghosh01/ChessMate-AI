@@ -519,6 +519,7 @@ class ChessBoard(
         val H1 = makeSquare(7, 0)
 
         val A8 = makeSquare(0, 7)
+        val B8 = makeSquare(1, 7)
         val C8 = makeSquare(2, 7)
         val D8 = makeSquare(3, 7)
         val E8 = makeSquare(4, 7)
