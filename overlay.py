@@ -9,6 +9,12 @@ import chess
 
 TRANSPARENT_KEY = "#010203"
 
+# Win32 constants for click-through + capture-invisible overlay
+_GWL_EXSTYLE = -20
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_TRANSPARENT = 0x00000020
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
 
 def square_to_visual_rc(square: chess.Square, orientation: str = "white") -> tuple[int, int]:
     """Convert a python-chess square index (0..63) to visual (row, col) with row 0 at top."""
@@ -20,7 +26,12 @@ def square_to_visual_rc(square: chess.Square, orientation: str = "white") -> tup
 
 
 class MoveOverlay:
-    """Transparent always-on-top board overlay drawing source/target highlights and an arrow."""
+    """Transparent always-on-top board overlay drawing source/target highlights and an arrow.
+
+    On Windows 10 (2004+) / Windows 11, configures the window as click-through
+    (WS_EX_TRANSPARENT) and excluded from screen capture (WDA_EXCLUDEFROMCAPTURE)
+    so mss never captures the overlay arrows over the chessboard.
+    """
 
     def __init__(self, master) -> None:
         import tkinter as tk
@@ -31,7 +42,34 @@ class MoveOverlay:
         self.canvas: Optional[tk.Canvas] = None
         self.region: dict[str, int] = {"left": 0, "top": 0, "width": 0, "height": 0}
         self.visible = False
+        self.excluded_from_capture = False
         self._last_move: Optional[tuple[chess.Square, chess.Square, str]] = None
+
+    def _apply_windows_overlay_flags(self, win) -> None:
+        """Make the overlay click-through and invisible to screen capture on Windows."""
+        if not sys.platform.startswith("win"):
+            self.excluded_from_capture = False
+            return
+        try:
+            import ctypes
+
+            win.update_idletasks()
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+
+            # Enable mouse click-through so the user can still play on the board beneath
+            ex_style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT)
+
+            # Exclude overlay from screen capture (mss / BitBlt / Desktop Duplication)
+            ok = user32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE)
+            self.excluded_from_capture = bool(ok)
+        except Exception:
+            self.excluded_from_capture = False
+
+    def needs_capture_hide(self) -> bool:
+        """Return True if the overlay would appear in mss screenshots unless temporarily hidden."""
+        return self.visible and not self.excluded_from_capture
 
     def _ensure_window(self) -> None:
         if self.win is not None and self.win.winfo_exists():
@@ -47,10 +85,9 @@ class MoveOverlay:
             win.attributes("-transparentcolor", TRANSPARENT_KEY)
             bg = TRANSPARENT_KEY
         else:
-            # Linux/macOS fallback: translucent always-on-top frame when no transparentcolor exists
             bg = "#111827"
             try:
-                win.attributes("-alpha", 0.38)
+                win.attributes("-alpha", 0.35)
             except tk.TclError:
                 pass
 
@@ -59,6 +96,7 @@ class MoveOverlay:
 
         self.win = win
         self.canvas = canvas
+        self._apply_windows_overlay_flags(win)
 
     def set_region(self, region: dict[str, int]) -> None:
         self.region = {
@@ -72,7 +110,7 @@ class MoveOverlay:
                 f"{self.region['width']}x{self.region['height']}"
                 f"+{self.region['left']}+{self.region['top']}"
             )
-            if self._last_move is not None:
+            if self._last_move is not None and self.visible:
                 self.show_move(*self._last_move)
 
     def show_move(
@@ -94,6 +132,8 @@ class MoveOverlay:
         self.win.geometry(f"{w}x{h}+{self.region['left']}+{self.region['top']}")
         self.win.deiconify()
         self.win.lift()
+        if sys.platform.startswith("win") and not self.excluded_from_capture:
+            self._apply_windows_overlay_flags(self.win)
         self.visible = True
 
         self.canvas.delete("all")
