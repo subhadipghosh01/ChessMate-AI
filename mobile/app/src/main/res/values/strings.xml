@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ChessMate Analyzer</string>
+    <string name="notification_channel_name">ChessMate Live Scan</string>
+    <string name="notification_title">ChessMate Read-Only Analyzer</string>
+    <string name="notification_body">Screen analysis service is running. Tap to open controls.</string>
+    <string name="fair_play_badge">READ-ONLY • NO AUTO-TAP</string>
+</resources>

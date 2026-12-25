@@ -1,0 +1,9 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+*.keystore
+*.jks
+app/src/main/jniLibs/
+app/src/main/assets/nnue/

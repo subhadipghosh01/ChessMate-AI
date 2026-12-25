@@ -1,0 +1,106 @@
+name: Android Build
+
+on:
+  push:
+    branches:
+      - feat/android-mobile-app
+      - main
+    paths:
+      - "mobile/**"
+      - ".github/workflows/android-build.yml"
+  pull_request:
+    paths:
+      - "mobile/**"
+      - ".github/workflows/android-build.yml"
+  workflow_dispatch:
+    inputs:
+      bundle_armv7:
+        description: "Also bundle armeabi-v7a Stockfish binary (larger APK)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
+
+      - name: Download official Stockfish Android binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_JSON="$(curl -fsSL https://api.github.com/repos/official-stockfish/Stockfish/releases/latest)"
+          TAG="$(echo "$RELEASE_JSON" | jq -r '.tag_name')"
+          echo "Using Stockfish release: ${TAG}"
+
+          fetch_abi() {
+            local pattern="$1"
+            local abi="$2"
+            local url
+            url="$(echo "$RELEASE_JSON" | jq -r --arg p "$pattern" '.assets[] | select(.name | test($p; "i")) | .browser_download_url' | head -n 1)"
+            if [[ -z "$url" || "$url" == "null" ]]; then
+              echo "::warning::No asset matched pattern '$pattern' in ${TAG}"
+              return 0
+            fi
+            echo "Downloading ${url} for ${abi}..."
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            curl -fsSL "$url" -o "$tmpdir/sf.tar.gz"
+            tar -xzf "$tmpdir/sf.tar.gz" -C "$tmpdir"
+
+            local bin
+            bin="$(find "$tmpdir" -type f -name 'stockfish*' ! -name '*.tar*' ! -name '*.nnue' ! -name '*.md' ! -name '*.txt' | head -n 1)"
+            if [[ -z "$bin" ]]; then
+              echo "::error::Could not locate stockfish binary inside archive for ${abi}"
+              rm -rf "$tmpdir"
+              exit 1
+            fi
+            mkdir -p "app/src/main/jniLibs/${abi}"
+            cp "$bin" "app/src/main/jniLibs/${abi}/libstockfish.so"
+            chmod 755 "app/src/main/jniLibs/${abi}/libstockfish.so"
+
+            local nnue
+            nnue="$(find "$tmpdir" -type f -name '*.nnue' | head -n 1 || true)"
+            if [[ -n "$nnue" ]]; then
+              mkdir -p "app/src/main/assets/nnue"
+              cp "$nnue" "app/src/main/assets/nnue/"
+            fi
+            ls -lh "app/src/main/jniLibs/${abi}/libstockfish.so"
+            rm -rf "$tmpdir"
+          }
+
+          fetch_abi "android-arm64" "arm64-v8a"
+          if [[ "${{ github.event.inputs.bundle_armv7 }}" == "true" ]]; then
+            fetch_abi "android-armv7" "armeabi-v7a"
+          fi
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessMate-Android-APK
+          path: mobile/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30

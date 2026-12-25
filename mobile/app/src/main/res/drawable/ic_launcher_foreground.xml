@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist chessboard emblem + upward move arrow -->
+    <path
+        android:fillColor="#1C222E"
+        android:strokeColor="#FBBF24"
+        android:strokeWidth="3"
+        android:pathData="M28,28 L80,28 L80,80 L28,80 Z" />
+    <path
+        android:fillColor="#334155"
+        android:pathData="M28,28 h26 v26 h-26 z M54,54 h26 v26 h-26 z" />
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M39,69 L65,43 L56,43 L56,37 L74,37 L74,55 L68,55 L68,46 L42,72 Z" />
+</vector>
