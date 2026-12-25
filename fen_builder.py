@@ -139,7 +139,6 @@ class TurnTracker:
             if candidate.board_fen() == target_placement:
                 matches.append(move)
                 if len(matches) > 1:
-                    # e.g. unlikely ambiguity; take first only for promotions (prefer queen)
                     break
         if len(matches) == 1:
             return matches[0]
@@ -186,7 +185,7 @@ class TurnTracker:
                     turn="w" if self.prev_board.turn else "b",
                 )
 
-            # Check if a single legal move transitioned from previous board
+            # 1. Check if a single legal move transitioned from previous board
             move = self._find_single_legal_move(self.prev_board, placement)
             if move is not None:
                 next_board = self.prev_board.copy(stack=False)
@@ -200,6 +199,24 @@ class TurnTracker:
                     turn="w" if next_board.turn else "b",
                     last_move_uci=move.uci(),
                 )
+
+            # 2. Self-correct if we started scanning mid-game on the opposite side's turn
+            flipped = self.prev_board.copy(stack=False)
+            flipped.turn = not flipped.turn
+            if flipped.is_valid():
+                alt_move = self._find_single_legal_move(flipped, placement)
+                if alt_move is not None:
+                    next_board = flipped.copy(stack=False)
+                    next_board.push(alt_move)
+                    self.prev_board = next_board.copy(stack=False)
+                    return FenResult(
+                        valid=True,
+                        fen=next_board.fen(),
+                        placement=placement,
+                        board=next_board,
+                        turn="w" if next_board.turn else "b",
+                        last_move_uci=alt_move.uci(),
+                    )
 
         # Starting position reset or brand-new puzzle jump
         if placement == chess.STARTING_BOARD_FEN:
@@ -219,7 +236,6 @@ class TurnTracker:
 
         res = validate_fen_position(placement, preferred, castling)
         if not res.valid:
-            # Try opposite turn (e.g., if opponent is currently giving check)
             alt = validate_fen_position(placement, fallback, castling)
             if alt.valid:
                 res = alt
