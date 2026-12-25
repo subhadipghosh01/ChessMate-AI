@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# App runtime state & calibration outputs
+config.json
+templates/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
