@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import queue
+import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """Align Tkinter logical coordinates with mss physical pixels on Windows high-DPI screens."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+
+        try:
+            # PROCESS_PER_MONITOR_DPI_AWARE (Windows 8.1+)
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_enable_windows_dpi_awareness()
 
 from calibrator import capture_starting_templates, select_board_region
 from capture import BoardCapturer
@@ -29,7 +49,6 @@ class ChessAnalyzerApp:
         self.root.configure(bg="#141820")
 
         self.cfg: AppConfig = load_config()
-        self.capturer = BoardCapturer(diff_threshold=self.cfg.frame_diff_threshold)
         self.detector = BoardDetector(
             templates_dir=self.cfg.templates_dir,
             match_threshold=self.cfg.match_threshold,
@@ -43,6 +62,7 @@ class ChessAnalyzerApp:
         self.stop_event = threading.Event()
         self.scanning = False
         self.force_rescan = threading.Event()
+        self.reset_capture = threading.Event()
         self.worker: Optional[threading.Thread] = None
 
         self._configure_styles()
@@ -233,11 +253,12 @@ class ChessAnalyzerApp:
         self.engine.set_path(self.cfg.stockfish_path)
         save_config(self.cfg)
         self._sync_overlay_visibility()
-        self.capturer.reset()
+        self.reset_capture.set()
         self.force_rescan.set()
         self.status_var.set("Settings saved to config.json.")
 
     def on_select_region(self) -> None:
+        self.overlay.hide()
         self.root.withdraw()
         try:
             region = select_board_region(self.root)
@@ -250,13 +271,18 @@ class ChessAnalyzerApp:
         save_config(self.cfg)
         self.region_var.set(self._format_region())
         self.overlay.set_region(region)
-        self.capturer.reset()
+        self.reset_capture.set()
         self.status_var.set("Board region saved. Now capture templates from the starting position.")
 
     def on_capture_templates(self) -> None:
         if not self.cfg.has_valid_region():
             messagebox.showwarning("Board Region Missing", "Please select the board region first.")
             return
+        # Hide app window and overlay briefly so they never contaminate captured piece templates
+        self.overlay.hide()
+        self.root.withdraw()
+        self.root.update()
+        time.sleep(0.18)
         try:
             saved = capture_starting_templates(
                 self.cfg.board_region,
@@ -265,10 +291,12 @@ class ChessAnalyzerApp:
             )
             self._load_templates_status()
             self.tracker.reset()
-            self.capturer.reset()
+            self.reset_capture.set()
             self.status_var.set(f"Captured {len(saved)} template files into '{self.cfg.templates_dir}/'.")
         except Exception as exc:
             messagebox.showerror("Template Capture Failed", str(exc))
+        finally:
+            self.root.deiconify()
 
     def on_toggle_scan(self) -> None:
         if not self.scanning:
@@ -285,16 +313,17 @@ class ChessAnalyzerApp:
                 return
             self.scanning = True
             self.scan_btn_var.set("Pause Live Scan")
-            self.capturer.reset()
+            self.reset_capture.set()
             self.force_rescan.set()
             self.status_var.set("Live scanning active…")
         else:
             self.scanning = False
             self.scan_btn_var.set("Resume Live Scan")
+            self.overlay.hide()
             self.status_var.set("Scanning paused.")
 
     def on_force_rescan(self) -> None:
-        self.capturer.reset()
+        self.reset_capture.set()
         self.force_rescan.set()
 
     def on_flip_orientation(self) -> None:
@@ -317,68 +346,76 @@ class ChessAnalyzerApp:
             self.status_var.set("FEN copied to clipboard.")
 
     def _scan_loop(self) -> None:
+        # Keep mss lifecycle strictly inside the worker thread for Windows GDI thread-safety
         last_analyzed_fen = ""
-        while not self.stop_event.is_set():
-            poll_sec = max(0.04, self.cfg.poll_interval_ms / 1000.0)
-            if not self.scanning or not self.cfg.has_valid_region() or not self.detector.loaded:
-                self.stop_event.wait(poll_sec)
-                continue
-
-            forced = self.force_rescan.is_set()
-            if forced:
-                self.force_rescan.clear()
-
-            try:
-                frame = self.capturer.grab(self.cfg.board_region)
-                if not forced and not self.capturer.has_changed(frame, commit=True):
+        with BoardCapturer(diff_threshold=self.cfg.frame_diff_threshold) as capturer:
+            while not self.stop_event.is_set():
+                poll_sec = max(0.04, self.cfg.poll_interval_ms / 1000.0)
+                if not self.scanning or not self.cfg.has_valid_region() or not self.detector.loaded:
                     self.stop_event.wait(poll_sec)
                     continue
+
+                if self.reset_capture.is_set():
+                    self.reset_capture.clear()
+                    capturer.reset()
+
+                forced = self.force_rescan.is_set()
                 if forced:
-                    self.capturer.has_changed(frame, commit=True)
+                    self.force_rescan.clear()
 
-                det = self.detector.detect(frame)
-                if not det.is_confident:
-                    self.ui_queue.put(
-                        ("status", f"Skipped mid-drag/uncertain frame (min conf {det.min_confidence:.2f}).")
+                try:
+                    frame = capturer.grab(self.cfg.board_region)
+                    # Do NOT commit baseline until detection + FEN validation succeed
+                    if not forced and not capturer.has_changed(frame, commit=False):
+                        self.stop_event.wait(poll_sec)
+                        continue
+
+                    det = self.detector.detect(frame)
+                    if not det.is_confident:
+                        self.ui_queue.put(
+                            ("status", f"Skipped mid-drag/uncertain frame (min conf {det.min_confidence:.2f}).")
+                        )
+                        self.stop_event.wait(poll_sec)
+                        continue
+
+                    fen_res = self.tracker.build_fen(
+                        det.matrix,
+                        orientation=self.cfg.orientation,
+                        side_to_play=self.cfg.side_to_play,
                     )
+                    if not fen_res.valid or fen_res.board is None or fen_res.fen is None:
+                        self.ui_queue.put(("status", f"Skipped invalid frame: {fen_res.reason}"))
+                        self.stop_event.wait(poll_sec)
+                        continue
+
+                    # Frame is valid & confident — commit as the new diff baseline
+                    capturer.has_changed(frame, commit=True)
+
+                    if not forced and fen_res.fen == last_analyzed_fen:
+                        self.stop_event.wait(poll_sec)
+                        continue
+                    last_analyzed_fen = fen_res.fen
+
+                    if fen_res.board.is_game_over():
+                        self.ui_queue.put(("gameover", fen_res.fen))
+                        self.stop_event.wait(poll_sec)
+                        continue
+
+                    analysis = self.engine.analyse(
+                        fen_res.board,
+                        limit_mode=self.cfg.limit_mode,
+                        time_limit_sec=self.cfg.time_limit_sec,
+                        depth_limit=self.cfg.depth_limit,
+                        multipv=self.cfg.multipv,
+                    )
+                    self.ui_queue.put(("analysis", fen_res.fen, analysis))
+
+                except StockfishUnavailableError as exc:
+                    self.ui_queue.put(("engine_error", str(exc)))
+                    self.stop_event.wait(0.8)
+                except Exception as exc:
+                    self.ui_queue.put(("status", f"Frame skipped: {exc}"))
                     self.stop_event.wait(poll_sec)
-                    continue
-
-                fen_res = self.tracker.build_fen(
-                    det.matrix,
-                    orientation=self.cfg.orientation,
-                    side_to_play=self.cfg.side_to_play,
-                )
-                if not fen_res.valid or fen_res.board is None or fen_res.fen is None:
-                    self.ui_queue.put(("status", f"Skipped invalid frame: {fen_res.reason}"))
-                    self.stop_event.wait(poll_sec)
-                    continue
-
-                if not forced and fen_res.fen == last_analyzed_fen:
-                    self.stop_event.wait(poll_sec)
-                    continue
-                last_analyzed_fen = fen_res.fen
-
-                if fen_res.board.is_game_over():
-                    self.ui_queue.put(("gameover", fen_res.fen))
-                    self.stop_event.wait(poll_sec)
-                    continue
-
-                analysis = self.engine.analyse(
-                    fen_res.board,
-                    limit_mode=self.cfg.limit_mode,
-                    time_limit_sec=self.cfg.time_limit_sec,
-                    depth_limit=self.cfg.depth_limit,
-                    multipv=self.cfg.multipv,
-                )
-                self.ui_queue.put(("analysis", fen_res.fen, analysis))
-
-            except StockfishUnavailableError as exc:
-                self.ui_queue.put(("engine_error", str(exc)))
-                self.stop_event.wait(0.8)
-            except Exception as exc:
-                self.ui_queue.put(("status", f"Frame skipped: {exc}"))
-                self.stop_event.wait(poll_sec)
 
     def _poll_ui_queue(self) -> None:
         try:
@@ -408,28 +445,4 @@ class ChessAnalyzerApp:
                         self.overlay.show_move(res.from_square, res.to_square, self.cfg.orientation)
                     else:
                         self.overlay.hide()
-        except queue.Empty:
-            pass
-
-        if not self.stop_event.is_set():
-            self.root.after(80, self._poll_ui_queue)
-
-    def on_close(self) -> None:
-        self.stop_event.set()
-        self.scanning = False
-        try:
-            self.overlay.destroy()
-            self.capturer.close()
-            self.engine.close()
-        finally:
-            self.root.destroy()
-
-
-def main() -> None:
-    root = tk.Tk()
-    ChessAnalyzerApp(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()
+        except queue.Empt
